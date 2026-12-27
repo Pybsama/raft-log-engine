@@ -14,9 +14,11 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -114,6 +116,78 @@ class RaftSnapshotTest {
                     new InstallSnapshotRequest(1L, "n1", 1L, 1L, bytes("a=OLD")));
             assertThat(older.accepted()).isFalse();
             assertThat(sm2.snapshotMap()).containsEntry("a", "1").containsEntry("b", "2");
+        }
+    }
+
+    @Test
+    void leaderServesInstallSnapshotFromInMemoryCacheWithoutDiskLoadsInSendHeartbeats() throws Exception {
+        SnapshotTestNetwork net = new SnapshotTestNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+        KvStateMachine sm1 = new KvStateMachine();
+        KvStateMachine sm2 = new KvStateMachine();
+        KvStateMachine sm3 = new KvStateMachine();
+
+        AtomicInteger leaderDiskLoads = new AtomicInteger();
+        SnapshotStore backingLeaderStore = FileSnapshotStore.open(tempDir.resolve("cached-n1-snapshot.bin"));
+        SnapshotStore countingLeaderStore = new SnapshotStore() {
+            @Override
+            public Optional<Snapshot> load() throws IOException {
+                leaderDiskLoads.incrementAndGet();
+                return backingLeaderStore.load();
+            }
+
+            @Override
+            public void save(Snapshot snapshot) throws IOException {
+                backingLeaderStore.save(snapshot);
+            }
+
+            @Override
+            public void close() throws IOException {
+                backingLeaderStore.close();
+            }
+        };
+
+        RaftConfig n1Config = new RaftConfig(
+                "n1", List.of("n2", "n3"),
+                Duration.ofMillis(150), Duration.ofMillis(300), Duration.ofMillis(50));
+
+        try (RaftNode n1 = new RaftNode(
+                n1Config,
+                SegmentedWal.open(tempDir.resolve("cached-n1-wal"), 100L),
+                FileRaftStateStore.open(tempDir.resolve("cached-n1-state.bin")),
+                countingLeaderStore,
+                net.transportFor("n1"),
+                sm1);
+             RaftNode n2 = createNode("n2", nodes, net, sm2);
+             RaftNode n3 = createNode("n3", nodes, net, sm3)) {
+
+            net.register("n1", n1);
+            assertThat(leaderDiskLoads.get()).isEqualTo(1); // constructor load only
+
+            net.isolate("n3");
+            n1.startElection();
+
+            for (int i = 1; i <= 5; i++) {
+                CompletableFuture<Long> f = n1.propose(bytes("k" + i + "=v" + i));
+                n1.sendHeartbeats();
+                n1.sendHeartbeats();
+                assertThat(f.get()).isEqualTo(i);
+            }
+
+            Snapshot snap = n1.takeSnapshot();
+            assertThat(snap.lastIncludedIndex()).isEqualTo(5L);
+            // Calling takeSnapshot() idempotently and catching up n3 must not re-read disk
+            assertThat(n1.takeSnapshot()).isEqualTo(snap);
+
+            net.heal("n3");
+            for (int r = 0; r < 4; r++) {
+                n1.sendHeartbeats();
+            }
+
+            assertThat(n2.commitIndex()).isEqualTo(5L);
+            assertThat(n3.commitIndex()).isEqualTo(5L);
+            assertThat(sm3.snapshotMap()).isEqualTo(sm1.snapshotMap());
+            assertThat(leaderDiskLoads.get()).isEqualTo(1);
         }
     }
 

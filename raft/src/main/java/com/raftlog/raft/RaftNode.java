@@ -45,9 +45,10 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
     private long currentTerm;
     private Optional<String> votedFor;
 
-    // Latest installed/taken snapshot metadata
+    // Latest installed/taken snapshot metadata and cached immutable payload
     private long snapshotLastIndex = 0L;
     private long snapshotLastTerm = 0L;
+    private Snapshot latestSnapshot;
 
     // Volatile state on all servers
     private RaftRole role = RaftRole.FOLLOWER;
@@ -98,6 +99,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
             Optional<Snapshot> persistedSnapshot = snapshotStore.load();
             if (persistedSnapshot.isPresent()) {
                 Snapshot snap = persistedSnapshot.get();
+                this.latestSnapshot = snap;
                 this.snapshotLastIndex = snap.lastIncludedIndex();
                 this.snapshotLastTerm = snap.lastIncludedTerm();
                 this.commitIndex = snap.lastIncludedIndex();
@@ -188,7 +190,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
     public void sendHeartbeats() {
         record OutboundAppend(String peerId, AppendEntriesRequest request, long sentTerm) {
         }
-        record OutboundSnapshot(String peerId, InstallSnapshotRequest request, long sentTerm) {
+        record OutboundSnapshot(String peerId, Snapshot snapshot, long sentTerm) {
         }
 
         List<OutboundAppend> outboundAppends;
@@ -211,16 +213,10 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
                 long peerNext = nextIndex.getOrDefault(peerId, lastLogIdx + 1);
 
                 // If the peer needs entries already compacted into our snapshot, ship InstallSnapshot.
+                // Capture only the cached immutable Snapshot reference under the lock; build the RPC
+                // payload (and any fallback disk load) outside RaftNode.lock.
                 if (snapshotLastIndex > 0 && peerNext <= snapshotLastIndex && snapshotStore != null) {
-                    Snapshot snap = loadSnapshotUnchecked().orElseThrow(() ->
-                            new IllegalStateException("Snapshot metadata set without persisted snapshot"));
-                    InstallSnapshotRequest snapReq = new InstallSnapshotRequest(
-                            currentTerm,
-                            config.nodeId(),
-                            snap.lastIncludedIndex(),
-                            snap.lastIncludedTerm(),
-                            snap.data());
-                    outboundSnapshots.add(new OutboundSnapshot(peerId, snapReq, currentTerm));
+                    outboundSnapshots.add(new OutboundSnapshot(peerId, latestSnapshot, currentTerm));
                     continue;
                 }
 
@@ -242,7 +238,17 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
 
         for (OutboundSnapshot call : outboundSnapshots) {
             try {
-                transport.sendInstallSnapshot(call.peerId(), call.request())
+                Snapshot snap = (call.snapshot() != null)
+                        ? call.snapshot()
+                        : loadSnapshotUnchecked().orElseThrow(() ->
+                                new IllegalStateException("Snapshot metadata set without persisted snapshot"));
+                InstallSnapshotRequest snapReq = new InstallSnapshotRequest(
+                        call.sentTerm(),
+                        config.nodeId(),
+                        snap.lastIncludedIndex(),
+                        snap.lastIncludedTerm(),
+                        snap.data());
+                transport.sendInstallSnapshot(call.peerId(), snapReq)
                         .whenComplete((response, error) -> {
                             clearInFlightPeer(call.peerId());
                             if (error != null || response == null) {
@@ -251,7 +257,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
                             handleInstallSnapshotResponse(
                                     call.peerId(),
                                     call.sentTerm(),
-                                    call.request().lastIncludedIndex(),
+                                    snapReq.lastIncludedIndex(),
                                     response);
                         });
             } catch (RuntimeException e) {
@@ -293,6 +299,9 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
                 throw new IllegalStateException("Cannot take snapshot before any entry is applied");
             }
             if (lastApplied <= snapshotLastIndex) {
+                if (latestSnapshot != null) {
+                    return latestSnapshot;
+                }
                 return snapshotStore.load().orElseThrow(() ->
                         new IllegalStateException("Snapshot metadata exists without persisted snapshot"));
             }
@@ -304,6 +313,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
 
             // Persist snapshot durably BEFORE compacting the WAL prefix
             snapshotStore.save(snapshot);
+            latestSnapshot = snapshot;
             snapshotLastIndex = snapIndex;
             snapshotLastTerm = snapTerm;
 
@@ -523,6 +533,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
                 ssm.restoreSnapshot(request.data());
             }
 
+            latestSnapshot = snapshot;
             snapshotLastIndex = request.lastIncludedIndex();
             snapshotLastTerm = request.lastIncludedTerm();
             commitIndex = request.lastIncludedIndex();
