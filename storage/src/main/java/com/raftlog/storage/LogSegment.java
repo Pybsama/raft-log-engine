@@ -40,6 +40,7 @@ public final class LogSegment implements AutoCloseable {
     public static final String FILE_EXTENSION = ".wal";
     private static final int INITIAL_OFFSET_CAPACITY = 1024;
     private static final int MAX_RANGE_READ_CHUNK_BYTES = 16 * 1024 * 1024;
+    static final int WRITE_CHUNK_BUFFER_BYTES = 256 * 1024;
 
     private final Path path;
     private final long baseIndex;
@@ -50,6 +51,7 @@ public final class LogSegment implements AutoCloseable {
     private long writePosition;
     private long lastTerm;
     private long recoveredTruncatedBytes;
+    private ByteBuffer writeChunkBuffer;
     private boolean sealed;
     private boolean closed;
 
@@ -191,8 +193,9 @@ public final class LogSegment implements AutoCloseable {
     }
 
     /**
-     * Atomically validates and appends a contiguous batch of entries using a single write buffer
-     * and (when {@code sync == true}) a single {@code fsync}.
+     * Atomically validates and appends a contiguous batch of entries by streaming through a
+     * reusable bounded direct {@link ByteBuffer} (256 KiB chunks) and (when {@code sync == true})
+     * issuing a single {@code fsync} for the entire batch.
      */
     public void appendBatch(List<LogEntry> entries, boolean sync) throws IOException {
         ensureOpen();
@@ -203,7 +206,7 @@ public final class LogSegment implements AutoCloseable {
         }
 
         long expectedIndex = nextIndex();
-        long totalBytesLong = 0;
+        int[] encodedSizes = new int[entries.size()];
         for (int i = 0; i < entries.size(); i++) {
             LogEntry entry = Objects.requireNonNull(entries.get(i), "batch contains null entry at index " + i);
             if (entry.index() != expectedIndex + i) {
@@ -212,33 +215,50 @@ public final class LogSegment implements AutoCloseable {
                                 + ": expected index " + (expectedIndex + i)
                                 + ", got " + entry.index());
             }
-            totalBytesLong += RecordCodec.encodedSize(entry);
-            if (totalBytesLong > Integer.MAX_VALUE) {
-                throw new IllegalArgumentException("Batch encoded size exceeds 2 GiB buffer limit");
-            }
+            encodedSizes[i] = RecordCodec.encodedSize(entry);
         }
 
-        ByteBuffer batchBuffer = ByteBuffer.allocate((int) totalBytesLong).order(ByteOrder.BIG_ENDIAN);
         long[] newOffsets = new long[entries.size()];
-        long cursor = writePosition;
-        for (int i = 0; i < entries.size(); i++) {
-            LogEntry entry = entries.get(i);
-            newOffsets[i] = cursor;
-            int size = RecordCodec.encodedSize(entry);
-            RecordCodec.encodeInto(entry, batchBuffer);
-            cursor += size;
-        }
-        batchBuffer.flip();
-
         long batchOffset = writePosition;
+        long cursor = batchOffset;
+        long chunkStartPos = batchOffset;
+
+        ByteBuffer chunk = reusableWriteChunkBuffer();
+        chunk.clear();
+
         try {
-            writeFully(channel, batchBuffer, batchOffset);
+            for (int i = 0; i < entries.size(); i++) {
+                LogEntry entry = entries.get(i);
+                int size = encodedSizes[i];
+                newOffsets[i] = cursor;
+
+                if (size > chunk.capacity()) {
+                    if (chunk.position() > 0) {
+                        chunkStartPos = flushWriteChunk(chunk, chunkStartPos);
+                    }
+                    ByteBuffer oversized = RecordCodec.encode(entry);
+                    writeFully(channel, oversized, cursor);
+                    cursor += size;
+                    chunkStartPos = cursor;
+                } else {
+                    if (chunk.remaining() < size) {
+                        chunkStartPos = flushWriteChunk(chunk, chunkStartPos);
+                    }
+                    RecordCodec.encodeInto(entry, chunk);
+                    cursor += size;
+                }
+            }
+            if (chunk.position() > 0) {
+                flushWriteChunk(chunk, chunkStartPos);
+            }
             if (sync) {
                 channel.force(true);
             }
         } catch (IOException e) {
             rollbackWrite(batchOffset, e);
             throw e;
+        } finally {
+            chunk.clear();
         }
 
         for (long offset : newOffsets) {
@@ -246,6 +266,21 @@ public final class LogSegment implements AutoCloseable {
         }
         writePosition = cursor;
         lastTerm = entries.getLast().term();
+    }
+
+    private ByteBuffer reusableWriteChunkBuffer() {
+        if (writeChunkBuffer == null) {
+            writeChunkBuffer = ByteBuffer.allocateDirect(WRITE_CHUNK_BUFFER_BYTES).order(ByteOrder.BIG_ENDIAN);
+        }
+        return writeChunkBuffer;
+    }
+
+    private long flushWriteChunk(ByteBuffer chunk, long position) throws IOException {
+        chunk.flip();
+        int bytes = chunk.remaining();
+        writeFully(channel, chunk, position);
+        chunk.clear();
+        return position + bytes;
     }
 
     /**
@@ -403,6 +438,7 @@ public final class LogSegment implements AutoCloseable {
         if (!sealed) {
             channel.force(true);
             sealed = true;
+            writeChunkBuffer = null;
         }
     }
 
@@ -462,6 +498,7 @@ public final class LogSegment implements AutoCloseable {
     public void close() throws IOException {
         if (!closed) {
             closed = true;
+            writeChunkBuffer = null;
             channel.close();
         }
     }
