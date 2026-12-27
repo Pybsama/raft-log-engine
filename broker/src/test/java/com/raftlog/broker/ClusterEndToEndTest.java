@@ -164,6 +164,136 @@ class ClusterEndToEndTest {
         }
     }
 
+    @Test
+    void recoversDurableWalAndHardStateAcrossFullThreeNodeClusterRestart() throws Exception {
+        List<String> nodeIds = List.of("n1", "n2", "n3");
+        Path clusterRoot = tempDir.resolve("full-restart");
+        long termBeforeRestart;
+
+        // Boot #1: elect leader, commit 2 entries across all 3 nodes, then shut down every node
+        Map<String, GrpcRaftServer> servers1 = new HashMap<>();
+        Map<String, RaftNode> nodes1 = new HashMap<>();
+        Map<String, LogBroker> brokers1 = new HashMap<>();
+        Map<String, List<LogEntry>> applied1 = new HashMap<>();
+        try {
+            bootCluster(nodeIds, clusterRoot, servers1, nodes1, brokers1, applied1);
+            String leader1 = awaitLeader(nodes1, null, Duration.ofSeconds(5));
+            long idx1 = brokers1.get(leader1).append(bytes("persist-1")).get(5, TimeUnit.SECONDS);
+            long idx2 = brokers1.get(leader1).append(bytes("persist-2")).get(5, TimeUnit.SECONDS);
+            assertThat(idx1).isEqualTo(1L);
+            assertThat(idx2).isEqualTo(2L);
+
+            awaitCondition(() -> nodeIds.stream().allMatch(id -> applied1.get(id).size() >= 2),
+                    Duration.ofSeconds(5));
+            termBeforeRestart = nodes1.get(leader1).currentTerm();
+        } finally {
+            closeCluster(servers1, nodes1, brokers1);
+        }
+
+        // Boot #2: reopen all 3 nodes from the exact same WAL & FileRaftStateStore paths
+        Map<String, GrpcRaftServer> servers2 = new HashMap<>();
+        Map<String, RaftNode> nodes2 = new HashMap<>();
+        Map<String, LogBroker> brokers2 = new HashMap<>();
+        Map<String, List<LogEntry>> applied2 = new HashMap<>();
+        try {
+            bootCluster(nodeIds, clusterRoot, servers2, nodes2, brokers2, applied2);
+
+            for (String id : nodeIds) {
+                assertThat(nodes2.get(id).currentTerm()).isGreaterThanOrEqualTo(termBeforeRestart);
+                assertThat(nodes2.get(id).lastLogIndex()).isEqualTo(2L);
+            }
+
+            String leader2 = awaitLeader(nodes2, null, Duration.ofSeconds(5));
+            long idx3 = brokers2.get(leader2).append(bytes("persist-3-after-restart"))
+                    .get(5, TimeUnit.SECONDS);
+            assertThat(idx3).isEqualTo(3L);
+
+            awaitCondition(() -> nodeIds.stream().allMatch(id -> applied2.get(id).size() >= 3),
+                    Duration.ofSeconds(5));
+
+            for (String id : nodeIds) {
+                assertThat(brokers2.get(id).readRange(1L, 3L))
+                        .extracting(LogEntry::payload)
+                        .containsExactly(
+                                bytes("persist-1"),
+                                bytes("persist-2"),
+                                bytes("persist-3-after-restart"));
+            }
+        } finally {
+            closeCluster(servers2, nodes2, brokers2);
+        }
+    }
+
+    private static void bootCluster(
+            List<String> nodeIds,
+            Path rootDir,
+            Map<String, GrpcRaftServer> servers,
+            Map<String, RaftNode> nodes,
+            Map<String, LogBroker> brokers,
+            Map<String, List<LogEntry>> applied) throws Exception {
+        Map<String, AtomicReference<RaftRpcHandler>> delegates = new HashMap<>();
+        Map<String, PeerAddress> addresses = new HashMap<>();
+
+        for (String id : nodeIds) {
+            AtomicReference<RaftRpcHandler> ref = new AtomicReference<>();
+            delegates.put(id, ref);
+            GrpcRaftServer server = GrpcRaftServer.start(0, new RaftRpcHandler() {
+                @Override
+                public RequestVoteResponse handleRequestVote(RequestVoteRequest request) {
+                    RaftRpcHandler target = ref.get();
+                    return target == null ? new RequestVoteResponse(0L, false) : target.handleRequestVote(request);
+                }
+
+                @Override
+                public AppendEntriesResponse handleAppendEntries(AppendEntriesRequest request) {
+                    RaftRpcHandler target = ref.get();
+                    return target == null ? new AppendEntriesResponse(0L, false, 0L) : target.handleAppendEntries(request);
+                }
+            });
+            servers.put(id, server);
+            addresses.put(id, new PeerAddress(id, "127.0.0.1", server.port()));
+        }
+
+        for (String id : nodeIds) {
+            List<String> peerIds = nodeIds.stream().filter(p -> !p.equals(id)).toList();
+            Map<String, PeerAddress> peerMap = new HashMap<>();
+            for (String peerId : peerIds) {
+                peerMap.put(peerId, addresses.get(peerId));
+            }
+            List<LogEntry> nodeApplied = new CopyOnWriteArrayList<>();
+            applied.put(id, nodeApplied);
+
+            RaftConfig config = new RaftConfig(
+                    id, peerIds, Duration.ofMillis(80), Duration.ofMillis(160), Duration.ofMillis(25));
+            RaftNode node = new RaftNode(
+                    config,
+                    SegmentedWal.open(rootDir.resolve(id + "/wal")),
+                    FileRaftStateStore.open(rootDir.resolve(id + "/raft-state.bin")),
+                    new GrpcRaftTransport(peerMap, Duration.ofMillis(400)),
+                    nodeApplied::add);
+            delegates.get(id).set(node);
+            nodes.put(id, node);
+            brokers.put(id, new LogBroker(node));
+        }
+
+        nodes.values().forEach(RaftNode::start);
+    }
+
+    private static void closeCluster(
+            Map<String, GrpcRaftServer> servers,
+            Map<String, RaftNode> nodes,
+            Map<String, LogBroker> brokers) throws Exception {
+        for (LogBroker broker : brokers.values()) {
+            broker.close();
+        }
+        for (GrpcRaftServer server : servers.values()) {
+            server.close();
+        }
+        for (RaftNode node : nodes.values()) {
+            node.close();
+        }
+    }
+
     private static String awaitLeader(
             Map<String, RaftNode> nodes, String excludedId, Duration timeout) throws InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();

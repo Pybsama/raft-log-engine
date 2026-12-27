@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -241,6 +242,79 @@ class RaftNodeElectionTest {
         }
     }
 
+    @Test
+    void singleNodeClusterElectsImmediatelyAndCommitsOnPropose() throws Exception {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<LogEntry> applied = new ArrayList<>();
+        RaftConfig singleNodeCfg = new RaftConfig(
+                "solo", List.of(), Duration.ofMillis(150), Duration.ofMillis(300), Duration.ofMillis(50));
+
+        try (RaftNode solo = new RaftNode(
+                singleNodeCfg,
+                SegmentedWal.open(tempDir.resolve("solo-wal")),
+                FileRaftStateStore.open(tempDir.resolve("solo-state.bin")),
+                net.transportFor("solo"),
+                applied::add)) {
+
+            solo.startElection();
+            assertThat(solo.role()).isEqualTo(RaftRole.LEADER);
+            assertThat(solo.currentTerm()).isEqualTo(1L);
+            assertThat(solo.leaderId()).contains("solo");
+
+            CompletableFuture<Long> f1 = solo.propose("one".getBytes(StandardCharsets.UTF_8));
+            CompletableFuture<Long> f2 = solo.propose("two".getBytes(StandardCharsets.UTF_8));
+            assertThat(f1.isDone()).isTrue();
+            assertThat(f2.isDone()).isTrue();
+            assertThat(f1.get()).isEqualTo(1L);
+            assertThat(f2.get()).isEqualTo(2L);
+            assertThat(solo.commitIndex()).isEqualTo(2L);
+            assertThat(solo.lastApplied()).isEqualTo(2L);
+            assertThat(applied).hasSize(2);
+            assertThat(solo.readCommitted(2L)).map(LogEntry::payload)
+                    .contains("two".getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    void splitVoteInTermOneRecoversCleanlyInSubsequentTerm() throws IOException {
+        // 4-node cluster (quorum = 3): split into {n1, n3} and {n2, n4} so n1 and n2 each win 2 votes in term 1
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3", "n4");
+
+        try (RaftNode n1 = createNode("n1", nodes, net);
+             RaftNode n2 = createNode("n2", nodes, net);
+             RaftNode n3 = createNode("n3", nodes, net);
+             RaftNode n4 = createNode("n4", nodes, net)) {
+
+            // Partition into two 2-node halves: {n1, n3} cannot reach {n2, n4}
+            net.blockBetween("n1", "n2");
+            net.blockBetween("n1", "n4");
+            net.blockBetween("n3", "n2");
+            net.blockBetween("n3", "n4");
+
+            n1.startElection(); // wins self + n3 = 2/4 (< quorum 3)
+            n2.startElection(); // wins self + n4 = 2/4 (< quorum 3)
+
+            assertThat(n1.role()).isEqualTo(RaftRole.CANDIDATE);
+            assertThat(n2.role()).isEqualTo(RaftRole.CANDIDATE);
+            assertThat(n1.currentTerm()).isEqualTo(1L);
+            assertThat(n2.currentTerm()).isEqualTo(1L);
+            assertThat(n3.votedFor()).contains("n1");
+            assertThat(n4.votedFor()).contains("n2");
+
+            // Heal partition and start next-term election on n1 -> wins 4/4 quorum and steps n2 down
+            net.clearLinkBlocks();
+            n1.startElection();
+
+            assertThat(n1.role()).isEqualTo(RaftRole.LEADER);
+            assertThat(n1.currentTerm()).isEqualTo(2L);
+            assertThat(n2.role()).isEqualTo(RaftRole.FOLLOWER);
+            assertThat(n2.currentTerm()).isEqualTo(2L);
+            assertThat(n3.currentTerm()).isEqualTo(2L);
+            assertThat(n4.currentTerm()).isEqualTo(2L);
+        }
+    }
+
     private RaftNode createNode(String nodeId, List<String> allNodes, InMemoryNetwork net) throws IOException {
         WriteAheadLog wal = SegmentedWal.open(tempDir.resolve(nodeId + "-wal"));
         return createNodeWithWal(nodeId, allNodes, net, wal);
@@ -279,6 +353,7 @@ class RaftNodeElectionTest {
     static final class InMemoryNetwork {
         private final Map<String, RaftRpcHandler> handlers = new HashMap<>();
         private final Set<String> isolatedNodes = new HashSet<>();
+        private final Set<String> blockedLinks = new HashSet<>();
 
         void register(String nodeId, RaftRpcHandler handler) {
             handlers.put(nodeId, handler);
@@ -292,12 +367,27 @@ class RaftNodeElectionTest {
             isolatedNodes.remove(nodeId);
         }
 
+        void blockBetween(String a, String b) {
+            blockedLinks.add(a + "->" + b);
+            blockedLinks.add(b + "->" + a);
+        }
+
+        void clearLinkBlocks() {
+            blockedLinks.clear();
+        }
+
+        private boolean isBlocked(String senderId, String peerId) {
+            return isolatedNodes.contains(senderId)
+                    || isolatedNodes.contains(peerId)
+                    || blockedLinks.contains(senderId + "->" + peerId);
+        }
+
         RaftTransport transportFor(String senderId) {
             return new RaftTransport() {
                 @Override
                 public CompletableFuture<RequestVoteResponse> sendRequestVote(
                         String peerId, RequestVoteRequest request) {
-                    if (isolatedNodes.contains(senderId) || isolatedNodes.contains(peerId)) {
+                    if (isBlocked(senderId, peerId)) {
                         return CompletableFuture.failedFuture(new IOException("Network partition"));
                     }
                     RaftRpcHandler target = handlers.get(peerId);
@@ -310,7 +400,7 @@ class RaftNodeElectionTest {
                 @Override
                 public CompletableFuture<AppendEntriesResponse> sendAppendEntries(
                         String peerId, AppendEntriesRequest request) {
-                    if (isolatedNodes.contains(senderId) || isolatedNodes.contains(peerId)) {
+                    if (isBlocked(senderId, peerId)) {
                         return CompletableFuture.failedFuture(new IOException("Network partition"));
                     }
                     RaftRpcHandler target = handlers.get(peerId);

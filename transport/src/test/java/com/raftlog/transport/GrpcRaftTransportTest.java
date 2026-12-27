@@ -9,6 +9,8 @@ import com.raftlog.raft.RaftRpcHandler;
 import com.raftlog.raft.RequestVoteRequest;
 import com.raftlog.raft.RequestVoteResponse;
 import com.raftlog.storage.LogEntry;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -148,6 +150,55 @@ class GrpcRaftTransportTest {
             InstallSnapshotResponse binaryResp = transport.sendInstallSnapshot("n2", binaryReq).get();
             assertThat(binaryResp).isEqualTo(new InstallSnapshotResponse(5L, true));
             assertThat(received.get()).isEqualTo(binaryReq);
+        }
+    }
+
+    @Test
+    void failsWithDeadlineExceededWhenServerHangsPastRpcTimeout() throws Exception {
+        RaftRpcHandler slowHandler = new RaftRpcHandler() {
+            @Override
+            public RequestVoteResponse handleRequestVote(RequestVoteRequest request) {
+                sleepQuietly(500);
+                return new RequestVoteResponse(request.term(), true);
+            }
+
+            @Override
+            public AppendEntriesResponse handleAppendEntries(AppendEntriesRequest request) {
+                sleepQuietly(500);
+                return new AppendEntriesResponse(request.term(), true, 0L);
+            }
+        };
+
+        try (GrpcRaftServer server = GrpcRaftServer.start(0, slowHandler);
+             GrpcRaftTransport transport = new GrpcRaftTransport(
+                     Map.of("slow", new PeerAddress("slow", "127.0.0.1", server.port())),
+                     Duration.ofMillis(80))) {
+
+            assertThatThrownBy(() -> transport
+                    .sendRequestVote("slow", new RequestVoteRequest(1L, "n1", 0L, 0L))
+                    .get())
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(StatusRuntimeException.class)
+                    .cause()
+                    .satisfies(e -> assertThat(((StatusRuntimeException) e).getStatus().getCode())
+                            .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+
+            assertThatThrownBy(() -> transport
+                    .sendAppendEntries("slow", new AppendEntriesRequest(1L, "n1", 0L, 0L, List.of(), 0L))
+                    .get())
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(StatusRuntimeException.class)
+                    .cause()
+                    .satisfies(e -> assertThat(((StatusRuntimeException) e).getStatus().getCode())
+                            .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+        }
+    }
+
+    private static void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

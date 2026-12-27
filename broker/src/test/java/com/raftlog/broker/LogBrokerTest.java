@@ -143,6 +143,33 @@ class LogBrokerTest {
         }
     }
 
+    @Test
+    void rejectsNullPayloadAndAllOperationsAfterClose() throws IOException {
+        BrokerTestNetwork net = new BrokerTestNetwork();
+        List<String> nodes = List.of("n1");
+
+        try (RaftNode n1 = createNode("n1", nodes, net)) {
+            LogBroker broker = new LogBroker(n1);
+            assertThatThrownBy(() -> broker.append(null))
+                    .isInstanceOf(NullPointerException.class);
+
+            broker.close();
+            broker.close(); // idempotent
+
+            assertThatThrownBy(() -> broker.append(bytes("after-close")).get())
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> broker.read(1L))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> broker.readRange(1L, 5L))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(broker::highWatermark)
+                    .isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(broker::leaderId)
+                    .isInstanceOf(IllegalStateException.class);
+        }
+    }
+
     private RaftNode createNode(String nodeId, List<String> allNodes, BrokerTestNetwork net)
             throws IOException {
         WriteAheadLog wal = SegmentedWal.open(tempDir.resolve(nodeId + "-wal"));
