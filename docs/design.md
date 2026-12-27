@@ -64,25 +64,30 @@ On startup, the WAL scans segments in ascending `baseIndex` order:
 
 ---
 
-## 5. Planned Public API (`com.raftlog.storage`)
+## 5. Public API (`com.raftlog.storage`)
 
 ```java
 public interface WriteAheadLog extends AutoCloseable {
-    long append(LogEntry entry);                   // Persists & fsyncs; returns entry index
-    void appendBatch(List<LogEntry> entries);      // Amortizes fsync across a batch (Phase 3 ready)
-    Optional<LogEntry> read(long index);           // O(log S) segment + O(1) offset lookup
-    List<LogEntry> readRange(long fromIndex, long toIndexInclusive);
-    void truncateSuffix(long fromIndex);           // Deletes entries >= fromIndex (Raft conflict resolution)
-    long firstIndex();                             // 0 if empty
-    long lastIndex();                              // 0 if empty
-    long lastTerm();                               // 0 if empty
+    long append(LogEntry entry) throws IOException;                   // Persists & fsyncs; returns entry index
+    void appendBatch(List<LogEntry> entries) throws IOException;      // Streams via 256 KiB direct buffer + single fsync
+    Optional<LogEntry> read(long index) throws IOException;           // O(log S) segment + O(1) offset lookup
+    List<LogEntry> readRange(long fromIndex, long toIndexInclusive) throws IOException;
+    void truncateSuffix(long fromIndex) throws IOException;           // Deletes entries >= fromIndex (Raft conflict resolution)
+    void truncatePrefix(long upToIndexInclusive) throws IOException;  // Compacts sealed segments <= snapshot boundary
+    void resetToIndex(long nextBaseIndex) throws IOException;         // Reinitializes WAL after InstallSnapshot jump
+    void sync() throws IOException;                                   // Forces active segment to durable storage
+    long firstIndex();                                                // 0 if empty
+    long lastIndex();                                                 // 0 if empty
+    long lastTerm();                                                  // 0 if empty
 }
 ```
 
 ---
 
-## 6. Phase 1 Milestones
-- **Milestone 1.1 (Current):** Project scaffold, design doc, `LogEntry`, `RecordCodec`, `CorruptedRecordException`, and framing unit tests.
-- **Milestone 1.2:** Single-file `LogSegment` (`FileChannel`, `force(true)`, in-memory offset index, torn-tail recovery).
-- **Milestone 1.3:** Multi-segment `SegmentedWal` implementing `WriteAheadLog` (rollover, binary search lookup, `truncateSuffix`).
-- **Milestone 1.4:** Crash-simulation test suite (partial headers, partial payloads, bit-flips, trailing garbage, restart loops) + Phase 1 review before starting Phase 2 (gRPC & Raft).
+## 6. Phase 1 Milestones (Complete)
+- **Milestone 1.1 (Complete):** Project scaffold, design doc, `LogEntry`, `RecordCodec`, `CorruptedRecordException`, and framing unit tests.
+- **Milestone 1.2 (Complete):** Single-file `LogSegment` (`FileChannel`, `force(true)`, in-memory offset index, torn-tail recovery, atomic write-failure rollback, contiguous `readRange()`, and reusable 256 KiB direct write chunk buffer for `appendBatch()`).
+- **Milestone 1.3 (Complete):** Multi-segment `SegmentedWal` implementing `WriteAheadLog` (rollover, exclusive `LOCK` file, binary search lookup, `truncateSuffix`, `truncatePrefix`, `resetToIndex`, and snapshot-aware reopen via `openWithSnapshotIndex()`).
+- **Milestone 1.4 (Complete):** Exhaustive crash-simulation test suite (byte-by-byte torn headers/payloads, mid-segment bit-flips, trailing garbage, zero-filled tails, and a 40-cycle crash/truncate/restart loop).
+
+For Phase 2 (Raft consensus, gRPC transport, and client broker), see [Phase 2 Design Document](phase2-design.md).
