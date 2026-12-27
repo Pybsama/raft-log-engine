@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -445,6 +446,62 @@ class RaftNodeReplicationTest {
                     assertThat(totalPayloadBytes).isLessThanOrEqualTo(70);
                 }
             }
+        }
+    }
+
+    @Test
+    void startedLeaderReplicatesProposeImmediatelyWithoutWaitingForHeartbeatInterval() throws Exception {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<LogEntry> appliedN1 = new ArrayList<>();
+
+        // Configure a very long heartbeat interval (10s) so waiting for the periodic tick would fail the 1s timeout
+        RaftConfig slowHeartbeatN1 = new RaftConfig(
+                "n1", List.of("n2", "n3"), Duration.ofSeconds(15), Duration.ofSeconds(30), Duration.ofSeconds(10));
+        RaftConfig slowHeartbeatN2 = new RaftConfig(
+                "n2", List.of("n1", "n3"), Duration.ofSeconds(15), Duration.ofSeconds(30), Duration.ofSeconds(10));
+        RaftConfig slowHeartbeatN3 = new RaftConfig(
+                "n3", List.of("n1", "n2"), Duration.ofSeconds(15), Duration.ofSeconds(30), Duration.ofSeconds(10));
+
+        try (RaftNode n1 = new RaftNode(
+                slowHeartbeatN1,
+                SegmentedWal.open(tempDir.resolve("imm-n1-wal")),
+                FileRaftStateStore.open(tempDir.resolve("imm-n1-state.bin")),
+                net.transportFor("n1"),
+                appliedN1::add);
+             RaftNode n2 = new RaftNode(
+                     slowHeartbeatN2,
+                     SegmentedWal.open(tempDir.resolve("imm-n2-wal")),
+                     FileRaftStateStore.open(tempDir.resolve("imm-n2-state.bin")),
+                     net.transportFor("n2"),
+                     entry -> {});
+             RaftNode n3 = new RaftNode(
+                     slowHeartbeatN3,
+                     SegmentedWal.open(tempDir.resolve("imm-n3-wal")),
+                     FileRaftStateStore.open(tempDir.resolve("imm-n3-state.bin")),
+                     net.transportFor("n3"),
+                     entry -> {})) {
+
+            net.register("n1", n1);
+            net.register("n2", n2);
+            net.register("n3", n3);
+
+            n1.startElection();
+            assertThat(n1.role()).isEqualTo(RaftRole.LEADER);
+            // Send initial empty heartbeat to establish nextHeartbeatNanos 10s in the future
+            n1.sendHeartbeats();
+
+            n1.start();
+            n2.start();
+            n3.start();
+
+            CompletableFuture<Long> proposal = n1.propose(bytes("immediate-replication"));
+            long committedIndex = proposal.get(1, TimeUnit.SECONDS);
+
+            assertThat(committedIndex).isEqualTo(1L);
+            assertThat(n1.commitIndex()).isEqualTo(1L);
+            assertThat(n2.lastLogIndex()).isEqualTo(1L);
+            assertThat(n3.lastLogIndex()).isEqualTo(1L);
+            assertThat(appliedN1).containsExactly(new LogEntry(1L, 1L, bytes("immediate-replication")));
         }
     }
 

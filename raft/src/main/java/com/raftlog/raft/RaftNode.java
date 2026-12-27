@@ -17,6 +17,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -338,6 +339,8 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
     public CompletableFuture<Long> propose(byte[] payload) {
         Objects.requireNonNull(payload, "payload must not be null");
 
+        CompletableFuture<Long> future;
+        ScheduledExecutorService immediateExecutor = null;
         lock.lock();
         try {
             if (closed) {
@@ -356,16 +359,22 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
                 return CompletableFuture.failedFuture(e);
             }
 
-            CompletableFuture<Long> future = new CompletableFuture<>();
+            future = new CompletableFuture<>();
             pendingProposals.put(nextLogIndex, future);
 
             if (config.quorumSize() == 1) {
                 advanceCommitIndexLocked();
+            } else if (started && scheduler != null && !scheduler.isShutdown()) {
+                immediateExecutor = scheduler;
             }
-            return future;
         } finally {
             lock.unlock();
         }
+
+        if (immediateExecutor != null) {
+            triggerImmediateReplication(immediateExecutor);
+        }
+        return future;
     }
 
     @Override
@@ -739,6 +748,7 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
 
     private void handleAppendEntriesResponse(
             String peerId, long sentTerm, AppendEntriesResponse response) {
+        ScheduledExecutorService immediateExecutor = null;
         lock.lock();
         try {
             if (closed) {
@@ -757,6 +767,10 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
                 matchIndex.put(peerId, updatedMatch);
                 nextIndex.put(peerId, updatedMatch + 1);
                 advanceCommitIndexLocked();
+                if (started && scheduler != null && !scheduler.isShutdown()
+                        && updatedMatch > prevMatch && updatedMatch < lastLogIndexLocked()) {
+                    immediateExecutor = scheduler;
+                }
             } else {
                 long currentNext = nextIndex.getOrDefault(peerId, 1L);
                 long backtracked = Math.max(1L, Math.min(currentNext - 1, response.matchIndex() + 1));
@@ -764,6 +778,24 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
             }
         } finally {
             lock.unlock();
+        }
+
+        if (immediateExecutor != null) {
+            triggerImmediateReplication(immediateExecutor);
+        }
+    }
+
+    private void triggerImmediateReplication(ScheduledExecutorService executor) {
+        try {
+            executor.execute(() -> {
+                try {
+                    sendHeartbeats();
+                } catch (IllegalStateException ignored) {
+                    // Node closed concurrently between scheduling and execution.
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // Scheduler shut down concurrently.
         }
     }
 
