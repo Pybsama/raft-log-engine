@@ -147,7 +147,11 @@ public final class GrpcRaftTransport implements RaftTransport {
                     @Override
                     public void onNext(AppendEntriesRpcResponse value) {
                         future.complete(new AppendEntriesResponse(
-                                value.getTerm(), value.getSuccess(), value.getMatchIndex()));
+                                value.getTerm(),
+                                value.getSuccess(),
+                                value.getMatchIndex(),
+                                value.getConflictTerm(),
+                                value.getConflictIndex()));
                     }
 
                     @Override

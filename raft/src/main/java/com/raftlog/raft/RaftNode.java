@@ -430,21 +430,29 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
             }
             resetElectionDeadlineLocked();
 
-            // Log consistency check at prevLogIndex / prevLogTerm
+            // Log consistency check at prevLogIndex / prevLogTerm with Raft §5.3 fast conflict hints
             if (request.prevLogIndex() > 0) {
                 if (request.prevLogIndex() < snapshotLastIndex) {
-                    return new AppendEntriesResponse(currentTerm, false, snapshotLastIndex);
+                    return new AppendEntriesResponse(
+                            currentTerm, false, snapshotLastIndex, 0L, snapshotLastIndex + 1);
                 } else if (request.prevLogIndex() == snapshotLastIndex) {
                     if (snapshotLastTerm != request.prevLogTerm()) {
-                        return new AppendEntriesResponse(currentTerm, false, snapshotLastIndex - 1);
+                        return new AppendEntriesResponse(
+                                currentTerm, false, Math.max(0L, snapshotLastIndex - 1),
+                                snapshotLastTerm, snapshotLastIndex);
                     }
                 } else {
                     Optional<LogEntry> prevEntry = readUnchecked(request.prevLogIndex());
                     if (prevEntry.isEmpty()) {
-                        return new AppendEntriesResponse(currentTerm, false, lastLogIndexLocked());
+                        long lastIdx = lastLogIndexLocked();
+                        return new AppendEntriesResponse(currentTerm, false, lastIdx, 0L, lastIdx + 1);
                     }
-                    if (prevEntry.get().term() != request.prevLogTerm()) {
-                        return new AppendEntriesResponse(currentTerm, false, request.prevLogIndex() - 1);
+                    long conflictTerm = prevEntry.get().term();
+                    if (conflictTerm != request.prevLogTerm()) {
+                        long firstIndexOfTerm = findFirstIndexOfTermLocked(conflictTerm, request.prevLogIndex());
+                        return new AppendEntriesResponse(
+                                currentTerm, false, Math.max(0L, firstIndexOfTerm - 1),
+                                conflictTerm, firstIndexOfTerm);
                     }
                 }
             }
@@ -773,8 +781,21 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
                 }
             } else {
                 long currentNext = nextIndex.getOrDefault(peerId, 1L);
-                long backtracked = Math.max(1L, Math.min(currentNext - 1, response.matchIndex() + 1));
-                nextIndex.put(peerId, backtracked);
+                long backtracked;
+                if (response.conflictIndex() > 0) {
+                    if (response.conflictTerm() > 0) {
+                        long searchUpper = Math.min(currentNext - 1, lastLogIndexLocked());
+                        long lastWithConflictTerm = findLastIndexOfTermLocked(response.conflictTerm(), searchUpper);
+                        backtracked = (lastWithConflictTerm > 0)
+                                ? lastWithConflictTerm + 1
+                                : response.conflictIndex();
+                    } else {
+                        backtracked = response.conflictIndex();
+                    }
+                } else {
+                    backtracked = Math.min(currentNext - 1, response.matchIndex() + 1);
+                }
+                nextIndex.put(peerId, Math.max(1L, backtracked));
             }
         } finally {
             lock.unlock();
@@ -783,6 +804,43 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
         if (immediateExecutor != null) {
             triggerImmediateReplication(immediateExecutor);
         }
+    }
+
+    private long findFirstIndexOfTermLocked(long term, long fromIndexInclusive) {
+        long minIndex = Math.max(1L, Math.max(snapshotLastIndex + 1, wal.firstIndex()));
+        long first = fromIndexInclusive;
+        for (long idx = fromIndexInclusive - 1; idx >= minIndex; idx--) {
+            Optional<LogEntry> entry = readUnchecked(idx);
+            if (entry.isEmpty() || entry.get().term() != term) {
+                break;
+            }
+            first = idx;
+        }
+        return first;
+    }
+
+    private long findLastIndexOfTermLocked(long term, long upperIndexInclusive) {
+        if (upperIndexInclusive < 1) {
+            return 0L;
+        }
+        long minIndex = Math.max(1L, Math.max(snapshotLastIndex + 1, wal.firstIndex()));
+        for (long idx = upperIndexInclusive; idx >= minIndex; idx--) {
+            Optional<LogEntry> entry = readUnchecked(idx);
+            if (entry.isEmpty()) {
+                continue;
+            }
+            long entryTerm = entry.get().term();
+            if (entryTerm == term) {
+                return idx;
+            }
+            if (entryTerm < term) {
+                return 0L;
+            }
+        }
+        if (snapshotLastIndex > 0 && snapshotLastIndex <= upperIndexInclusive && snapshotLastTerm == term) {
+            return snapshotLastIndex;
+        }
+        return 0L;
     }
 
     private void triggerImmediateReplication(ScheduledExecutorService executor) {

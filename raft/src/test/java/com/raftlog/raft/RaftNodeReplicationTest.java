@@ -505,6 +505,90 @@ class RaftNodeReplicationTest {
         }
     }
 
+    @Test
+    void leaderFastBacktracksLongDivergedFollowerSuffixInConstantRoundTrips() throws Exception {
+        // Shared prefix: index 1 (term 1), indices 2..4 (term 2)
+        // Leader (term 5) has: [1:t1, 2..4:t2, 5..30:t5]
+        // Follower has diverged suffix: [1:t1, 2..4:t2, 5..25:t2, 26..45:t3] (41 conflicting entries across 2 terms!)
+        // Without conflictTerm/conflictIndex, backtracking takes 26+ RPCs; with fast rollback, <= 3 RPCs!
+        WriteAheadLog leaderWal = SegmentedWal.open(tempDir.resolve("fast-leader-wal"));
+        WriteAheadLog followerWal = SegmentedWal.open(tempDir.resolve("fast-follower-wal"));
+        WriteAheadLog peer3Wal = SegmentedWal.open(tempDir.resolve("fast-peer3-wal"));
+
+        LogEntry shared1 = new LogEntry(1L, 1L, bytes("shared-1"));
+        leaderWal.append(shared1);
+        followerWal.append(shared1);
+        peer3Wal.append(shared1);
+        for (int i = 2; i <= 4; i++) {
+            LogEntry shared = new LogEntry(2L, i, bytes("shared-" + i));
+            leaderWal.append(shared);
+            followerWal.append(shared);
+            peer3Wal.append(shared);
+        }
+        for (int i = 5; i <= 30; i++) {
+            LogEntry leaderEntry = new LogEntry(5L, i, bytes("leader-" + i));
+            leaderWal.append(leaderEntry);
+            peer3Wal.append(leaderEntry);
+        }
+        for (int i = 5; i <= 25; i++) {
+            followerWal.append(new LogEntry(2L, i, bytes("stale-t2-" + i)));
+        }
+        for (int i = 26; i <= 45; i++) {
+            followerWal.append(new LogEntry(3L, i, bytes("stale-t3-" + i)));
+        }
+
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+        List<AppendEntriesRequest> rpcsToFollower = new ArrayList<>();
+
+        RaftTransport baseN1 = net.transportFor("n1");
+        RaftTransport countingN1 = new RaftTransport() {
+            @Override
+            public CompletableFuture<RequestVoteResponse> sendRequestVote(String peerId, RequestVoteRequest req) {
+                return baseN1.sendRequestVote(peerId, req);
+            }
+
+            @Override
+            public CompletableFuture<AppendEntriesResponse> sendAppendEntries(String peerId, AppendEntriesRequest req) {
+                if ("n2".equals(peerId)) {
+                    rpcsToFollower.add(req);
+                }
+                return baseN1.sendAppendEntries(peerId, req);
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        RaftStateStore leaderState = FileRaftStateStore.open(tempDir.resolve("fast-n1-state.bin"));
+        leaderState.save(new RaftState(5L, java.util.Optional.of("n1")));
+        RaftConfig leaderCfg = new RaftConfig(
+                "n1", List.of("n2", "n3"),
+                Duration.ofMillis(150), Duration.ofMillis(300), Duration.ofMillis(50));
+
+        try (RaftNode leader = new RaftNode(leaderCfg, leaderWal, leaderState, countingN1, entry -> {});
+             RaftNode follower = createNodeWithWal("n2", nodes, net, followerWal, new ArrayList<>());
+             RaftNode peer3 = createNodeWithWal("n3", nodes, net, peer3Wal, new ArrayList<>())) {
+
+            net.register("n1", leader);
+            leader.startElection(); // elects in term 6
+            assertThat(leader.role()).isEqualTo(RaftRole.LEADER);
+
+            // Round 1: prevLogIndex=30 (term 5 vs follower's term 3) -> jumps past term 3 to index 26
+            // Round 2: prevLogIndex=25 (term 5 vs follower's term 2) -> leader has term 2 up to index 4 -> jumps to index 5!
+            // Round 3: prevLogIndex=4 (term 2 matches!) -> truncates 5..45 and appends 5..30!
+            leader.sendHeartbeats();
+            leader.sendHeartbeats();
+            leader.sendHeartbeats();
+
+            assertThat(rpcsToFollower).hasSize(3);
+            assertThat(follower.lastLogIndex()).isEqualTo(30L);
+            assertThat(follower.lastLogTerm()).isEqualTo(5L);
+            assertThat(peer3.lastLogIndex()).isEqualTo(30L);
+        }
+    }
+
     private RaftNode createNode(
             String nodeId, List<String> allNodes, InMemoryNetwork net, List<LogEntry> applied)
             throws IOException {
