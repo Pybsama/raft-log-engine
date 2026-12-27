@@ -471,12 +471,57 @@ class LogSegmentTest {
         }
     }
 
+    @Test
+    void appendBatchStreamsMultiChunkBatchWithSingleFsyncAndSupportsOversizedEntry() throws IOException {
+        Path segPath = tempDir.resolve(LogSegment.fileName(1L));
+        FileChannel raw = FileChannel.open(segPath,
+                StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+        FaultInjectingFileChannel faulty = new FaultInjectingFileChannel(raw);
+
+        List<LogEntry> batch = new java.util.ArrayList<>();
+        // 200 entries * 2 KiB (~400 KiB > 256 KiB chunk buffer) + 1 oversized 300 KiB entry + 5 trailing entries
+        for (int i = 1; i <= 200; i++) {
+            byte[] payload = new byte[2048];
+            java.util.Arrays.fill(payload, (byte) (i & 0x7F));
+            batch.add(new LogEntry(1L, i, payload));
+        }
+        byte[] hugePayload = new byte[LogSegment.WRITE_CHUNK_BUFFER_BYTES + 48 * 1024];
+        java.util.Arrays.fill(hugePayload, (byte) 0x5A);
+        batch.add(new LogEntry(2L, 201L, hugePayload));
+        for (int i = 202; i <= 206; i++) {
+            batch.add(entry(2L, i, "after-huge-" + i));
+        }
+
+        try (LogSegment segment = LogSegment.openWithChannel(segPath, 1L, faulty, true)) {
+            faulty.positionalWriteCalls = 0;
+            faulty.forceCalls = 0;
+
+            segment.appendBatch(batch, true);
+
+            assertThat(faulty.forceCalls).isEqualTo(1);
+            assertThat(faulty.positionalWriteCalls).isGreaterThanOrEqualTo(4);
+            assertThat(segment.entryCount()).isEqualTo(batch.size());
+            assertThat(segment.lastTerm()).isEqualTo(2L);
+        }
+
+        // Strict sealed reopen confirms every chunk and the oversized entry persisted cleanly
+        try (LogSegment reopened = LogSegment.open(segPath, 1L, false)) {
+            assertThat(reopened.entryCount()).isEqualTo(batch.size());
+            assertThat(reopened.read(1L)).contains(batch.get(0));
+            assertThat(reopened.read(200L)).contains(batch.get(199));
+            assertThat(reopened.read(201L)).contains(batch.get(200));
+            assertThat(reopened.read(206L)).contains(batch.get(205));
+        }
+    }
+
     private static final class FaultInjectingFileChannel extends FileChannel {
         private final FileChannel delegate;
         int failNextWriteAfterBytes = -1;
         boolean failNextForce;
         boolean failNextTruncate;
         int positionalReadCalls;
+        int positionalWriteCalls;
+        int forceCalls;
 
         private FaultInjectingFileChannel(FileChannel delegate) {
             this.delegate = delegate;
@@ -484,6 +529,7 @@ class LogSegmentTest {
 
         @Override
         public int write(ByteBuffer src, long position) throws IOException {
+            positionalWriteCalls++;
             if (failNextWriteAfterBytes >= 0) {
                 int toWrite = Math.min(failNextWriteAfterBytes, src.remaining());
                 failNextWriteAfterBytes = -1;
@@ -499,6 +545,7 @@ class LogSegmentTest {
 
         @Override
         public void force(boolean metaData) throws IOException {
+            forceCalls++;
             if (failNextForce) {
                 failNextForce = false;
                 throw new IOException("Simulated force failure");
