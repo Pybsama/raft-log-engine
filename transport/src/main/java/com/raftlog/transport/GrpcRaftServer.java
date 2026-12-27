@@ -138,6 +138,8 @@ public final class GrpcRaftServer implements AutoCloseable {
                         .setTerm(domainResp.term())
                         .setSuccess(domainResp.success())
                         .setMatchIndex(domainResp.matchIndex())
+                        .setConflictTerm(domainResp.conflictTerm())
+                        .setConflictIndex(domainResp.conflictIndex())
                         .build();
                 responseObserver.onNext(rpcResp);
                 responseObserver.onCompleted();
