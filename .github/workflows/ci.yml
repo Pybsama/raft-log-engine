@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-and-test:
     name: Build & Test (Java 21)
@@ -24,6 +31,41 @@ jobs:
 
       - name: Compile and run all tests
         run: mvn -B test
+
+      - name: Publish JUnit test summary
+        if: always()
+        shell: python3 {0}
+        run: |
+          import glob, os, xml.etree.ElementTree as ET
+
+          rows = []
+          totals = [0, 0, 0, 0, 0.0]
+          for path in sorted(glob.glob("*/target/surefire-reports/TEST-*.xml")):
+              module = path.split(os.sep)[0]
+              root = ET.parse(path).getroot()
+              suite = root.attrib.get("name", os.path.basename(path)).rsplit(".", 1)[-1]
+              tests = int(root.attrib.get("tests", 0))
+              failures = int(root.attrib.get("failures", 0))
+              errors = int(root.attrib.get("errors", 0))
+              skipped = int(root.attrib.get("skipped", 0))
+              elapsed = float(root.attrib.get("time", 0.0))
+              status = "PASS" if (failures == 0 and errors == 0) else "FAIL"
+              rows.append((module, suite, status, tests, failures, errors, skipped, elapsed))
+              totals[0] += tests
+              totals[1] += failures
+              totals[2] += errors
+              totals[3] += skipped
+              totals[4] += elapsed
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path and rows:
+              with open(summary_path, "a", encoding="utf-8") as out:
+                  out.write("## JUnit Test Summary\n\n")
+                  out.write(f"**Total:** {totals[0]} tests · {totals[1]} failures · {totals[2]} errors · {totals[3]} skipped ({totals[4]:.2f}s)\n\n")
+                  out.write("| Module | Suite | Status | Tests | Failures | Errors | Skipped | Time (s) |\n")
+                  out.write("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | ---: |\n")
+                  for m, s, st, t, f, e, sk, tm in rows:
+                      out.write(f"| `{m}` | `{s}` | **{st}** | {t} | {f} | {e} | {sk} | {tm:.2f} |\n")
 
       - name: Upload test reports on failure
         if: failure()

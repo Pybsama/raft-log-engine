@@ -1,0 +1,73 @@
+name: PR Merge-Conflict Monitor
+
+on:
+  push:
+    branches: [ main ]
+  pull_request_target:
+    branches: [ main ]
+    types: [ opened, synchronize, reopened ]
+  workflow_dispatch:
+
+permissions:
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: pr-conflict-monitor
+  cancel-in-progress: false
+
+jobs:
+  check-merge-conflicts:
+    name: Check Open PRs for Merge Conflicts
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Label or clear merge-conflict status on open PRs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        shell: python3 {0}
+        run: |
+          import json, os, subprocess, time
+
+          repo = os.environ["REPO"]
+          label = "merge-conflict"
+
+          def gh(*args, check=True):
+              res = subprocess.run(["gh", *args], capture_output=True, text=True)
+              if check and res.returncode != 0:
+                  raise RuntimeError(f"gh {' '.join(args)} failed: {res.stderr}")
+              return res.stdout.strip()
+
+          # Ensure label exists
+          gh("label", "create", label,
+             "--repo", repo,
+             "--color", "B60205",
+             "--description", "Pull request has merge conflicts with main",
+             "--force",
+             check=False)
+
+          prs = json.loads(gh("pr", "list", "--repo", repo, "--state", "open",
+                              "--json", "number,labels") or "[]")
+
+          for pr in prs:
+              num = str(pr["number"])
+              has_label = any(l["name"] == label for l in pr.get("labels", []))
+
+              # GitHub computes mergeable asynchronously after a push; retry briefly while UNKNOWN
+              mergeable = "UNKNOWN"
+              for _ in range(6):
+                  info = json.loads(gh("pr", "view", num, "--repo", repo, "--json", "mergeable"))
+                  mergeable = info.get("mergeable", "UNKNOWN")
+                  if mergeable != "UNKNOWN":
+                      break
+                  time.sleep(3)
+
+              if mergeable == "CONFLICTING":
+                  if not has_label:
+                      gh("pr", "edit", num, "--repo", repo, "--add-label", label)
+                      gh("pr", "comment", num, "--repo", repo, "--body",
+                         "This pull request currently has merge conflicts with `main`. "
+                         "Please rebase or merge `main` into your branch and resolve the conflicts so CI can run.")
+              elif mergeable == "MERGEABLE" and has_label:
+                  gh("pr", "edit", num, "--repo", repo, "--remove-label", label)
