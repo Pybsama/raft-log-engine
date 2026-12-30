@@ -140,6 +140,16 @@ class RaftHttpServerTest {
             assertThat(append.statusCode()).isEqualTo(503);
             assertThat(append.body()).isEqualTo("{\"error\":\"NOT_LEADER\",\"leaderHint\":\"leader\\n1\"}");
             assertThat(append.headers().firstValue("X-Raft-Leader")).isEmpty();
+
+            // Non-ISO-8859-1 leader IDs (> U+00FF) must also keep the 503 JSON hint instead of throwing 400
+            node.handleAppendEntries(new AppendEntriesRequest(2L, "leader雪", 0L, 0L, List.of(), 0L));
+            HttpResponse<String> unicodeAppend = client.send(
+                    HttpRequest.newBuilder(URI.create(base + "/append"))
+                            .POST(HttpRequest.BodyPublishers.ofString("entry")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(unicodeAppend.statusCode()).isEqualTo(503);
+            assertThat(unicodeAppend.body()).isEqualTo("{\"error\":\"NOT_LEADER\",\"leaderHint\":\"leader雪\"}");
+            assertThat(unicodeAppend.headers().firstValue("X-Raft-Leader")).isEmpty();
         }
     }
 

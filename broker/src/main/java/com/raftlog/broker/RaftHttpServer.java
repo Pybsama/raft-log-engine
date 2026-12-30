@@ -160,9 +160,10 @@ public final class RaftHttpServer implements AutoCloseable {
         } catch (ExecutionException e) {
             Throwable cause = e.getCause();
             if (cause instanceof NotLeaderException notLeader) {
-                // Keep the 503 JSON hint even when the ID contains controls that cannot go in a header.
+                // Keep the 503 JSON hint even when the ID contains characters that cannot go in an HTTP header.
                 notLeader.leaderHint()
-                        .filter(hint -> hint.chars().noneMatch(ch -> ch < 0x20 && ch != '\t'))
+                        .filter(hint -> hint.chars().allMatch(
+                                ch -> ch == '\t' || (ch >= 0x20 && ch <= 0xFF && ch != 0x7F)))
                         .ifPresent(hint -> exchange.getResponseHeaders().set("X-Raft-Leader", hint));
                 String json = "{\"error\":\"NOT_LEADER\",\"leaderHint\":"
                         + jsonOptional(notLeader.leaderHint()) + "}";
