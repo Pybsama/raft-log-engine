@@ -492,8 +492,11 @@ public final class RaftNode implements RaftRpcHandler, AutoCloseable {
                     ? request.prevLogIndex()
                     : entries.getLast().index();
             if (request.leaderCommit() > commitIndex) {
-                commitIndex = Math.min(request.leaderCommit(), Math.min(lastNewIndex, lastLogIndexLocked()));
-                applyCommittedEntriesLocked();
+                long newCommit = Math.min(request.leaderCommit(), Math.min(lastNewIndex, lastLogIndexLocked()));
+                if (newCommit > commitIndex) {
+                    commitIndex = newCommit;
+                    applyCommittedEntriesLocked();
+                }
             }
 
             return new AppendEntriesResponse(currentTerm, true, lastNewIndex);

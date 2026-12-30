@@ -202,6 +202,37 @@ class RaftNodeReplicationTest {
     }
 
     @Test
+    void delayedHeartbeatWithOlderPrevLogIndexNeverRegressesCommitIndex() throws IOException {
+        InMemoryNetwork net = new InMemoryNetwork();
+        List<String> nodes = List.of("n1", "n2", "n3");
+        LogEntry e1 = new LogEntry(1L, 1L, bytes("entry-1"));
+        LogEntry e2 = new LogEntry(1L, 2L, bytes("entry-2"));
+        LogEntry e3 = new LogEntry(1L, 3L, bytes("entry-3"));
+        LogEntry e4 = new LogEntry(1L, 4L, bytes("entry-4"));
+
+        try (RaftNode follower = createNode("n2", nodes, net, new ArrayList<>())) {
+            AppendEntriesResponse initial = follower.handleAppendEntries(new AppendEntriesRequest(
+                    1L, "n1", 0L, 0L, List.of(e1, e2, e3, e4), 4L));
+            assertThat(initial.success()).isTrue();
+            assertThat(follower.commitIndex()).isEqualTo(4L);
+
+            // Delayed/reordered heartbeat with prevLogIndex=1 < commitIndex=4 and higher leaderCommit=10
+            AppendEntriesResponse delayed = follower.handleAppendEntries(new AppendEntriesRequest(
+                    1L, "n1", 1L, 1L, List.of(), 10L));
+            assertThat(delayed.success()).isTrue();
+            assertThat(follower.commitIndex()).isEqualTo(4L);
+            assertThat(follower.readCommitted(4L)).contains(e4);
+
+            // Committed-entry truncation guard must remain intact at index 3
+            AppendEntriesResponse rogue = follower.handleAppendEntries(new AppendEntriesRequest(
+                    2L, "n3", 2L, 1L, List.of(new LogEntry(2L, 3L, bytes("rogue-3"))), 4L));
+            assertThat(rogue.success()).isFalse();
+            assertThat(follower.commitIndex()).isEqualTo(4L);
+            assertThat(follower.readCommitted(3L)).contains(e3);
+        }
+    }
+
+    @Test
     void leaderDoesNotPileUpOverlappingReplicationRpcsToSlowPeer() throws IOException {
         List<CompletableFuture<AppendEntriesResponse>> pendingToN2 = new ArrayList<>();
         RaftTransport slowTransport = new RaftTransport() {
