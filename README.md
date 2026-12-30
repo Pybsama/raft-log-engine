@@ -1,6 +1,7 @@
 # Raft Log Engine
 
 [![CI](https://github.com/devanupriyj-code/raft-log-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/devanupriyj-code/raft-log-engine/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/devanupriyj-code/raft-log-engine)](https://github.com/devanupriyj-code/raft-log-engine/releases/latest)
 ![Java 21](https://img.shields.io/badge/Java-21-ED8B00?logo=openjdk&logoColor=white)
 ![Maven](https://img.shields.io/badge/Maven-3.9%2B-C71A36?logo=apachemaven&logoColor=white)
 ![gRPC + Protobuf](https://img.shields.io/badge/Transport-gRPC%20%2B%20Protobuf-244C5A)
@@ -56,18 +57,20 @@ Building a real replicated log is deceptively subtle. Naive implementations sile
 
 ## Architecture Overview
 
-Raft Log Engine is organized into four cleanly layered Maven modules with a strict unidirectional dependency graph:
+Raft Log Engine is organized into six cleanly layered Maven modules with a strict unidirectional dependency graph:
 
 ```mermaid
 flowchart TB
-    Client["Client Application"] --> Broker["broker: LogBroker"]
-    Broker --> Raft["raft: RaftNode"]
+    Client["Client Application / curl"] --> HTTP["broker: RaftHttpServer & LogBroker"]
+    HTTP --> Raft["raft: RaftNode"]
     Raft <--> Transport["transport: GrpcRaftTransport & GrpcRaftServer"]
-    Transport <--> Peers["Peer Raft Nodes (TCP / gRPC / Protobuf)"]
-    Raft --> StateStore["raft: FileRaftStateStore (term & votedFor)"]
+    Transport <--> Peers["Peer Raft Nodes (gRPC / Protobuf)"]
+    Raft --> StateStore["raft: FileRaftStateStore & FileSnapshotStore"]
     Raft --> WAL["storage: SegmentedWal (WriteAheadLog)"]
     WAL --> Segments["storage: LogSegment + RecordCodec (FileChannel + CRC32 + fsync)"]
-    Raft --> SM["StateMachine (Ordered Committed Apply)"]
+    Raft --> SM["StateMachine / SnapshotStateMachine"]
+    Chaos["chaos: ChaosCluster"] --> Raft
+    Bench["bench: JMH Benchmarks"] --> WAL
 ```
 
 | Module | Package | Runtime Dependencies | Role |
@@ -113,9 +116,9 @@ data/node-1/wal/
 └── 00000000000000008511.wal     # Active segment: appends go here
 ```
 
-- **Fast Lookups:** `SegmentedWal` binary-searches open segments in **O(log S)** by `baseIndex`, and each `LogSegment` maintains a dense primitive `long[]` byte-offset table for **O(1)** single-syscall positional reads.
+- **Fast Lookups & Low-GC I/O:** `SegmentedWal` binary-searches open segments in **O(log S)** by `baseIndex`, and each `LogSegment` maintains a dense primitive `long[]` byte-offset table for **O(1)** single-syscall positional reads. Range queries (`readRange()`) issue contiguous chunked reads (up to 16 MiB per chunk), and `appendBatch()` streams through a lazily allocated, reusable **256 KiB direct `ByteBuffer`** with a single `fsync`.
 - **Durability Barriers:** Writes call `FileChannel.force(true)` when sync is enabled; rollover seals the old segment, creates the next segment, and `fsync`s the parent directory so new/deleted directory entries survive crashes.
-- **Write-Failure Rollback:** If `write()` or `force(true)` throws an `IOException` (such as `ENOSPC`), `LogSegment` truncates any partially written bytes back to the pre-write offset.
+- **Write-Failure Rollback & Compaction:** If `write()` or `force(true)` throws an `IOException` (such as `ENOSPC`), `LogSegment` truncates any partially written bytes back to the pre-write offset. `truncatePrefix()` compacts superseded segments after snapshots, and `openWithSnapshotIndex()` validates retained prefix segments across restarts.
 
 #### Crash Recovery & Integrity Policy
 On startup, `SegmentedWal.open()` acquires `LOCK`, validates that the first segment starts at `expectedFirstIndex` (default `1`) and that all segment boundaries are contiguous (`prev.lastIndex() + 1 == next.baseIndex()`), then scans every record:
@@ -130,8 +133,8 @@ On startup, `SegmentedWal.open()` acquires `LOCK`, validates that the first segm
 
 The `raft` module implements the core Raft consensus protocol on top of `WriteAheadLog` and a pluggable `RaftTransport`.
 
-#### Durable Hard-State (`FileRaftStateStore`)
-Before responding to any `RequestVote` or advancing its term, a node must durably persist `(currentTerm, votedFor)`. `FileRaftStateStore` writes a CRC32-protected binary record (`magic "RFST"` + `crc32` + `term` + `votedFor`) to a sibling `.tmp` file, calls `fsync`, performs an `ATOMIC_MOVE` over the target file, and `fsync`s the parent directory.
+#### Durable Hard-State & Snapshots (`FileRaftStateStore`, `FileSnapshotStore`)
+Before responding to any `RequestVote` or advancing its term, a node durably persists `(currentTerm, votedFor)` via `FileRaftStateStore` (`magic "RFST"`), and persists point-in-time state machine snapshots via `FileSnapshotStore` (`magic "RFSN"`). Both write a CRC32-protected binary record to a sibling `.tmp` file, call `fsync`, perform an `ATOMIC_MOVE` over the target file, `fsync` the parent directory, and clean up orphaned `.tmp` files on write/fsync errors.
 
 #### Consensus Rules Implemented in `RaftNode`
 - **Leader Election (§5.2 & §5.4.1):**
@@ -140,11 +143,13 @@ Before responding to any `RequestVote` or advancing its term, a node must durabl
   - A voter grants at most one vote per term (idempotent for retries from the same candidate) and only if the candidate's log is at least as up-to-date (`lastLogTerm` higher, or equal `lastLogTerm` with `lastLogIndex >= own lastLogIndex`).
   - Winning a strict majority (`clusterSize / 2 + 1`) promotes the candidate to `LEADER`.
 - **Term Authority & Step-Down:** Any incoming RPC or response with `term > currentTerm` immediately converts a node back to `FOLLOWER`, updates `currentTerm`, clears `votedFor`, fails pending client proposals with `NotLeaderException`, and persists state.
-- **Log Replication & Conflict Reconciliation (§5.3):**
-  - The leader tracks `nextIndex` and `matchIndex` per peer and sends `AppendEntries` (heartbeats or batches of unsent WAL entries).
-  - Followers verify `prevLogIndex`/`prevLogTerm`, reject mismatches so the leader backtracks `nextIndex`, and truncate diverged uncommitted suffixes via `wal.truncateSuffix()` before appending leader entries.
+- **Log Replication, Fast Backtracking & Snapshots (§5.3 & §7):**
+  - The leader tracks `nextIndex` and `matchIndex` per peer, caps outbound `AppendEntries` batches by count and byte budget, deduplicates in-flight per-peer RPCs (`inFlightReplicationPeers`), and triggers immediate replication on `propose()` when `start()` is active.
+  - On `prevLogTerm` mismatch, followers return Raft §5.3 `conflictTerm` and `conflictIndex` hints so the leader jumps past entire conflicting terms in 1 RPC per term instead of $O(N)$ round-trips.
+  - Followers truncate diverged uncommitted suffixes via `wal.truncateSuffix()`, strictly guard entries at `index <= commitIndex` from truncation, and catch up from compacted prefixes via `InstallSnapshot` (served from an in-memory cached immutable `Snapshot` outside `RaftNode.lock`).
 - **Commit Safety (§5.4.2):**
   - A leader advances `commitIndex` only for entries from its **current term** once replicated to a quorum — never directly committing prior-term entries by replica count alone.
+  - Follower `commitIndex` advances strictly monotonically (delayed/reordered heartbeats can never regress `commitIndex`).
   - Committed entries are applied sequentially (`lastApplied + 1 .. commitIndex`) to the user-supplied `StateMachine`.
 - **Deadlock-Free Concurrency & Testability:**
   - `RaftNode` snapshots outbound RPCs under its `ReentrantLock` and **releases the lock before invoking `RaftTransport`**, preventing lock-inversion deadlocks across synchronous or multi-threaded transports.
@@ -154,23 +159,24 @@ Before responding to any `RequestVote` or advancing its term, a node must durabl
 
 ### 3. gRPC + Protobuf Transport (`transport`)
 
-Defined in [transport/src/main/proto/raft.proto](transport/src/main/proto/raft.proto), `RaftService` exposes two unary RPCs:
+Defined in [transport/src/main/proto/raft.proto](transport/src/main/proto/raft.proto), `RaftService` exposes three unary RPCs:
 
 - `RequestVote(RequestVoteRpcRequest) returns (RequestVoteRpcResponse)`
-- `AppendEntries(AppendEntriesRpcRequest) returns (AppendEntriesRpcResponse)`
+- `AppendEntries(AppendEntriesRpcRequest) returns (AppendEntriesRpcResponse)` *(includes `conflict_term` and `conflict_index` for §5.3 fast rollback)*
+- `InstallSnapshot(InstallSnapshotRpcRequest) returns (InstallSnapshotRpcResponse)`
 
 - **`GrpcRaftServer`:** Netty-backed gRPC server (32 MiB max inbound message size, ephemeral port `0` support) translating Protobuf frames into `RaftRpcHandler` calls.
-- **`GrpcRaftTransport`:** Implements `RaftTransport` with one `ManagedChannel` and non-blocking async `RaftServiceStub` per peer, attaching per-RPC deadlines and bridging gRPC `StreamObserver` callbacks into `CompletableFuture`.
+- **`GrpcRaftTransport`:** Implements `RaftTransport` with one `ManagedChannel` and non-blocking async `RaftServiceStub` per peer, attaching per-RPC deadlines (`DEADLINE_EXCEEDED` on slow/hung peers) and bridging gRPC `StreamObserver` callbacks into `CompletableFuture`.
 
 ---
 
-### 4. Client Log Broker (`broker`)
+### 4. Client Log Broker & HTTP Server (`broker`)
 
-`LogBroker` wraps a `RaftNode` with clean client-facing log semantics:
-
-- `append(byte[] payload)` — proposes a record to the leader and returns a `CompletableFuture<Long>` completing with the 1-based committed offset once replicated to a quorum; fails immediately on followers with `NotLeaderException` carrying `leaderHint()`.
-- `read(long offset)` / `readRange(long fromOffset, long toOffsetInclusive)` — strictly bounded by `highWatermark()` (`commitIndex`) so clients **never observe uncommitted entries**.
-- `highWatermark()` / `leaderId()` — exposes commit progress and current leader metadata.
+- **`LogBroker`:** Wraps `RaftNode` with clean client-facing log semantics:
+  - `append(byte[] payload)` — proposes a record to the leader and returns a `CompletableFuture<Long>` completing with the 1-based committed offset once replicated to a quorum; fails immediately on followers with `NotLeaderException` carrying `leaderHint()`.
+  - `read(long offset)` / `readRange(long fromOffset, long toOffsetInclusive)` — strictly bounded by `highWatermark()` (`commitIndex`) so clients **never observe uncommitted entries**.
+  - `highWatermark()` / `leaderId()` — exposes commit progress and current leader metadata, with null-payload and post-close lifecycle guards.
+- **`RaftHttpServer` & `RaftNodeServerMain`:** Zero-dependency HTTP API (`GET /health`, `GET /status`, `POST /append` with bounded 16 MiB body cap returning `413 Payload Too Large`, `GET /read/{offset}`), snapshot-aware WAL reopen on restart, and reverse-order startup cleanup on partial bind/open failures.
 
 ---
 
@@ -206,9 +212,16 @@ raft-log-engine/
 ├── pom.xml                                  # Parent Maven reactor (Java 21, -Xlint:all -Werror)
 ├── Dockerfile                               # Multi-stage JDK 21 build -> Alpine JRE 21 runtime
 ├── docker-compose.yml                       # 3-node Raft cluster with persistent volumes & healthchecks
-├── .github/workflows/ci.yml                 # GitHub Actions CI running mvn test on JDK 21
+├── CONTRIBUTING.md                          # Contributor guide, PR conventions, and local dev checks
+├── SECURITY.md                              # Vulnerability reporting & security boundaries
+├── .github/
+│   ├── workflows/ci.yml                     # GitHub Actions CI (JDK 21, JUnit PR summary, concurrency cancel)
+│   ├── workflows/pr-conflict-check.yml      # Automated open-PR merge-conflict monitor & labeler
+│   ├── ISSUE_TEMPLATE/                      # Structured bug report & feature request templates
+│   └── PULL_REQUEST_TEMPLATE.md             # PR verification checklist
 ├── docs/
 │   ├── design.md                            # Phase 1 storage & crash-recovery design document
+│   ├── phase2-design.md                     # Phase 2 Raft, gRPC, concurrency & broker design document
 │   └── code-reference.md                    # Complete class, schema, and function reference
 ├── storage/                                 # Phase 1 & 3: Pure Java NIO segmented WAL + prefix compaction
 ├── raft/                                    # Phase 2 & 3: Raft consensus, hard-state, snapshots, InstallSnapshot
@@ -231,12 +244,14 @@ raft-log-engine/
 mvn test
 ```
 
-Run tests for a single module:
+Run tests for a single module (use `-am` for downstream modules):
 ```bash
 mvn test -pl storage
-mvn test -pl raft
-mvn test -pl transport
-mvn test -pl broker
+mvn test -pl raft -am
+mvn test -pl transport -am
+mvn test -pl broker -am
+mvn test -pl chaos -am
+mvn test -pl bench -am
 ```
 
 ### Example: Using `SegmentedWal` Directly
@@ -297,12 +312,12 @@ java -jar bench/target/benchmarks.jar SegmentedWalBenchmark -prof jfr
 
 ## Testing & Crash-Simulation Coverage
 
-All **135 automated tests** across **17 test suites** and **6 modules** compile cleanly under `-Xlint:all -Werror`:
+All **136 automated tests** across **17 test suites** and **6 modules** compile cleanly under `-Xlint:all -Werror` and run automatically on every PR (with a per-module JUnit summary and automated merge-conflict monitor):
 
 | Module | Suites | Tests | What Is Verified |
 | :--- | :---: | :---: | :--- |
 | **`storage`** | 6 | **83** | Binary wire layout, defensive copies, single-bit-flip detection, segment rollover, O(1)/O(log S) reads, contiguous `readRange` reads, reusable 256 KiB direct `appendBatch` streaming, directory `LOCK`, write-failure rollback, missing prefix detection, prefix compaction (`truncatePrefix` + snapshot-aware reopen), exhaustive byte-by-byte torn-write recovery, zero-filled tails, and a 40-cycle crash/truncate/restart loop. |
-| **`raft`** | 5 | **32** | Atomic `FileRaftStateStore` & `FileSnapshotStore` persistence + orphaned `.tmp` cleanup, single-node & quorum elections, split-vote recovery, Raft §5.4.1 up-to-date check, heartbeat interval cadence, immediate `propose()` replication, Raft §5.3 fast conflict backtracking, `AppendEntries` contiguity & count/byte batch capping, committed-entry truncation guard, per-peer in-flight RPC deduplication, conflict truncation, partition healing, Raft §5.4.2 commit safety, and cached `InstallSnapshot` catch-up. |
+| **`raft`** | 5 | **33** | Atomic `FileRaftStateStore` & `FileSnapshotStore` persistence + orphaned `.tmp` cleanup, single-node & quorum elections, split-vote recovery, Raft §5.4.1 up-to-date check, heartbeat interval cadence, immediate `propose()` replication, Raft §5.3 fast conflict backtracking, `AppendEntries` contiguity & count/byte batch capping, committed-entry truncation guard, monotonic `commitIndex` guard on delayed heartbeats, per-peer in-flight RPC deduplication, conflict truncation, partition healing, Raft §5.4.2 commit safety, and cached `InstallSnapshot` catch-up. |
 | **`transport`** | 1 | **4** | Live loopback gRPC `RequestVote`, `AppendEntries`, and `InstallSnapshot` round-trip (empty no-op and full 0–255 binary payloads), unreachable/unknown peer failure handling, and RPC `DEADLINE_EXCEEDED` expiration against slow servers. |
 | **`broker`** | 3 | **12** | Committed-only `highWatermark` isolation, `LogBroker` null-payload & post-close guards, follower `NotLeaderException` hint, failover history, live 3-node gRPC cluster E2E failover + full 3-node restart recovery, snapshot-compacted node WAL restart, partial-startup cleanup, and `RaftHttpServer` endpoints (`413` payload cap, `503` closed-broker handling). |
 | **`chaos`** | 1 | **2** | Seeded 5-node deterministic fault-injection simulation (partitions, drops, reordering/duplication, node restarts) asserting zero Election Safety, Log Matching, and State Machine Safety violations plus bit-for-bit seed reproducibility. |
@@ -327,6 +342,7 @@ All **135 automated tests** across **17 test suites** and **6 modules** compile 
 - [Phase 1 Design Document](docs/design.md) — WAL binary framing, segment rollover, and crash-recovery invariants.
 - [Phase 2 Design Document](docs/phase2-design.md) — Raft state transitions, hard-state/snapshot binary formats, gRPC wire protocol, concurrency model, and broker consistency guarantees.
 - [Complete Code & Function Reference](docs/code-reference.md) — Exhaustive reference of every module, class, record, Protobuf schema, and function.
+- [Contributing Guide](CONTRIBUTING.md) & [Security Policy](SECURITY.md) — Local development workflow, PR checklist, and vulnerability reporting.
 
 ---
 
